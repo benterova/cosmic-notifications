@@ -461,6 +461,8 @@ impl CosmicNotifications {
                                     .symbolic(true),
                             )
                             .on_press(Message::Dismissed(n.id))
+                            // 16px icon + 14px on each side: a 44px touch target.
+                            .padding(14)
                             .class(cosmic::theme::Button::Text);
 
                             let e = Element::from(
