@@ -275,6 +275,70 @@ pub fn notifications() -> Subscription<Event> {
 
 pub struct Notifications(Sender<Input>, NonZeroU32, Vec<Connection>);
 
+/// Signals the notification to all subscribers at once, and returns those whose
+/// connection is still usable.
+#[allow(clippy::too_many_arguments)]
+async fn notify_subscribers(
+    subscribers: Vec<Connection>,
+    app_name: &str,
+    id: u32,
+    app_icon: &str,
+    summary: &str,
+    body: &str,
+    actions: &[&str],
+    hints: &HashMap<&str, zbus::zvariant::Value<'_>>,
+    expire_timeout: i32,
+) -> Vec<Connection> {
+    let sends = subscribers.into_iter().map(|c| async move {
+        let iface_ref = tokio::time::timeout(
+            tokio::time::Duration::from_millis(100),
+            c.object_server()
+                .interface::<_, NotificationsApplet>("/com/system76/NotificationsApplet"),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let hints = hints
+            .iter()
+            .filter_map(|(k, v)| Some((*k, v.try_clone().ok()?)))
+            .collect();
+        let sent = tokio::time::timeout(
+            tokio::time::Duration::from_millis(500),
+            NotificationsApplet::notify(
+                iface_ref.signal_emitter(),
+                app_name,
+                id,
+                app_icon,
+                summary,
+                body,
+                actions.to_vec(),
+                hints,
+                expire_timeout,
+            ),
+        )
+        .await;
+        match sent {
+            // The peer is gone: drop the connection.
+            Ok(Err(err)) => {
+                error!("Failed to notify applet of notification {}", err);
+                None
+            }
+            // A slow applet may still recover.
+            Err(err) => {
+                error!("Failed to notify applet of notification {}", err);
+                Some(c)
+            }
+            Ok(Ok(())) => Some(c),
+        }
+    });
+
+    futures::future::join_all(sends)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 #[interface(name = "org.freedesktop.Notifications")]
 impl Notifications {
     async fn close_notification(&self, id: u32) {
@@ -372,52 +436,9 @@ impl Notifications {
             expire_timeout,
         );
 
-        if !n.transient() {
-            let mut new_conns = Vec::with_capacity(self.2.len());
-            for c in self.2.drain(..) {
-                let object_server = c.object_server();
-                let Ok(Ok(iface_ref)) = tokio::time::timeout(
-                    tokio::time::Duration::from_millis(100),
-                    object_server
-                        .interface::<_, NotificationsApplet>("/com/system76/NotificationsApplet"),
-                )
-                .await
-                else {
-                    continue;
-                };
-                let hints_clone = hints
-                    .iter()
-                    .filter_map(|(k, v)| Some((*k, v.try_clone().ok()?)))
-                    .collect();
-                let sent = tokio::time::timeout(
-                    tokio::time::Duration::from_millis(500),
-                    NotificationsApplet::notify(
-                        iface_ref.signal_emitter(),
-                        app_name,
-                        id,
-                        app_icon,
-                        summary,
-                        body,
-                        actions.clone(),
-                        hints_clone,
-                        expire_timeout,
-                    ),
-                )
-                .await;
-                match sent {
-                    // The peer is gone: drop the connection.
-                    Ok(Err(err)) => error!("Failed to notify applet of notification {}", err),
-                    // A slow applet may still recover.
-                    Err(err) => {
-                        error!("Failed to notify applet of notification {}", err);
-                        new_conns.push(c);
-                    }
-                    Ok(Ok(())) => new_conns.push(c),
-                }
-            }
-            self.2 = new_conns;
-        }
+        let transient = n.transient();
 
+        // Queue the toast first, so that a hung subscriber cannot delay it.
         if let Err(err) = self
             .0
             .send(if replaces_id == 0 {
@@ -428,6 +449,21 @@ impl Notifications {
             .await
         {
             tracing::error!("Failed to send notification: {}", err);
+        }
+
+        if !transient {
+            self.2 = notify_subscribers(
+                std::mem::take(&mut self.2),
+                app_name,
+                id,
+                app_icon,
+                summary,
+                body,
+                &actions,
+                &hints,
+                expire_timeout,
+            )
+            .await;
         }
 
         id
@@ -465,4 +501,55 @@ impl Notifications {
         id: u32,
         reason: u32,
     ) -> zbus::Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    /// A daemon side connection to one subscriber, and the subscriber's end.
+    async fn subscriber() -> (Connection, Connection) {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        mine.set_nonblocking(true).unwrap();
+        theirs.set_nonblocking(true).unwrap();
+        let (tx, _rx) = channel(1);
+        let server = ConnectionBuilder::unix_stream(mine)
+            .p2p()
+            .server(zbus::Guid::generate())
+            .serve_at(
+                "/com/system76/NotificationsApplet",
+                NotificationsApplet { tx },
+            );
+        let client = ConnectionBuilder::unix_stream(theirs).p2p();
+        let (server, client) = tokio::join!(server.build(), client.build());
+        (server.unwrap(), client.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_closed_subscriber_is_dropped() {
+        let (alive, _alive_peer) = subscriber().await;
+        let (dead, dead_peer) = subscriber().await;
+        dead_peer.close().await.unwrap();
+
+        let mut subscribers = vec![alive, dead];
+        // The first send after the peer closed may still be accepted.
+        for id in 1..=3 {
+            subscribers = notify_subscribers(
+                subscribers,
+                "app",
+                id,
+                "",
+                "summary",
+                "body",
+                &[],
+                &HashMap::new(),
+                -1,
+            )
+            .await;
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(subscribers.len(), 1);
+    }
 }
