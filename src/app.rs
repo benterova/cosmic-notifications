@@ -24,7 +24,7 @@ use cosmic::surface::action::LiveSettings;
 use cosmic::widget::{autosize, button, icon, text};
 use cosmic::{Application, Element, app::Task};
 use cosmic_notifications_config::{NotificationsConfig, UrgencyFilter};
-use cosmic_notifications_util::markup::html_to_spans;
+use cosmic_notifications_util::markup::{html_to_spans, truncate_spans};
 use cosmic_notifications_util::{ActionId, CloseReason, Notification};
 use cosmic_panel_config::{CosmicPanelConfig, CosmicPanelOuput, PanelAnchor};
 use enumflags2::BitFlags;
@@ -35,6 +35,22 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 static NOTIFICATIONS_APPLET: &str = "com.system76.CosmicAppletNotifications";
+
+/// Limits on the text of a toast, so that it cannot grow over the whole screen.
+const MAX_SUMMARY_CHARS: usize = 200;
+const MAX_BODY_LINES: usize = 8;
+const MAX_BODY_CHARS: usize = 400;
+/// Tall enough for a toast at those limits, so their text is not clipped.
+const MAX_TOAST_HEIGHT: u16 = 800;
+
+/// The first line of `summary`, cut to [`MAX_SUMMARY_CHARS`].
+fn truncated_summary(summary: &str) -> Cow<'_, str> {
+    let line = summary.lines().next().unwrap_or_default();
+    match line.char_indices().nth(MAX_SUMMARY_CHARS) {
+        Some((end, _)) => Cow::from(format!("{}\u{2026}", &line[..end])),
+        None => Cow::from(line),
+    }
+}
 
 pub fn run() -> cosmic::iced::Result {
     cosmic::app::run::<CosmicNotifications>(
@@ -396,7 +412,7 @@ impl CosmicNotifications {
             size_limits: Limits::NONE
                 .min_width(300.0)
                 .min_height(1.0)
-                .max_height(1920.0)
+                .max_height(MAX_TOAST_HEIGHT.into())
                 .max_width(300.0),
             anchor_rect,
             anchor: if bottom {
@@ -477,10 +493,17 @@ impl CosmicNotifications {
                                             .align_y(Alignment::Center)
                                     },
                                     column![
-                                        text::body(n.summary.lines().next().unwrap_or_default())
+                                        text::body(truncated_summary(&n.summary))
                                             .width(Length::Fill),
-                                        Element::from(rich_text(html_to_spans(&n.body)).size(12.0))
-                                            .map(|_: ()| Message::Ignore)
+                                        Element::from(
+                                            rich_text(truncate_spans(
+                                                html_to_spans(&n.body),
+                                                MAX_BODY_LINES,
+                                                MAX_BODY_CHARS,
+                                            ))
+                                            .size(12.0)
+                                        )
+                                        .map(|_: ()| Message::Ignore)
                                     ]
                                 )
                                 .width(Length::Fill),
@@ -509,7 +532,7 @@ impl CosmicNotifications {
                             .min_width(200.)
                             .min_height(100.)
                             .max_width(300.)
-                            .max_height(1920.),
+                            .max_height(MAX_TOAST_HEIGHT.into()),
                     )
                     .map(cosmic::Action::App)
                 })),
