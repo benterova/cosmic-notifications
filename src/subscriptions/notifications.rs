@@ -389,7 +389,7 @@ impl Notifications {
                     .iter()
                     .filter_map(|(k, v)| Some((*k, v.try_clone().ok()?)))
                     .collect();
-                match tokio::time::timeout(
+                let sent = tokio::time::timeout(
                     tokio::time::Duration::from_millis(500),
                     NotificationsApplet::notify(
                         iface_ref.signal_emitter(),
@@ -403,13 +403,17 @@ impl Notifications {
                         expire_timeout,
                     ),
                 )
-                .await
-                {
+                .await;
+                match sent {
+                    // The peer is gone: drop the connection.
                     Ok(Err(err)) => error!("Failed to notify applet of notification {}", err),
-                    Err(err) => error!("Failed to notify applet of notification {}", err),
-                    Ok(_) => {}
+                    // A slow applet may still recover.
+                    Err(err) => {
+                        error!("Failed to notify applet of notification {}", err);
+                        new_conns.push(c);
+                    }
+                    Ok(Ok(())) => new_conns.push(c),
                 }
-                new_conns.push(c);
             }
             self.2 = new_conns;
         }
