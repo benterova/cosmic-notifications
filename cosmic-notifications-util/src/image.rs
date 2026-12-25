@@ -1,6 +1,11 @@
 use fast_image_resize as fr;
 use std::str::FromStr;
 use zbus::zvariant::{Signature, Structure};
+
+/// Longest side, in pixels, of a raw picture kept from a notification.
+/// The toast and the notification shade draw it at up to 48 physical pixels.
+const MAX_SIDE: u32 = 64;
+
 pub struct ImageData {
     pub width: u32,
     pub height: u32,
@@ -33,15 +38,19 @@ impl ImageData {
             }
         };
 
-        if rgba.width <= 16 && rgba.height <= 16 {
+        let longest = rgba.width.max(rgba.height);
+        if longest <= MAX_SIDE {
             return rgba;
         }
+        // Keep the shape of the picture.
+        let scale =
+            |side: u32| (u64::from(side) * u64::from(MAX_SIDE) / u64::from(longest)).max(1) as u32;
+        let (width, height) = (scale(rgba.width), scale(rgba.height));
         let mut src =
             fr::images::Image::from_vec_u8(rgba.width, rgba.height, rgba.data, fr::PixelType::U8x4)
                 .unwrap();
 
-        let mut dst =
-            fr::images::Image::new(rgba.width.min(16), rgba.height.min(16), fr::PixelType::U8x4);
+        let mut dst = fr::images::Image::new(width, height, fr::PixelType::U8x4);
 
         // Multiple RGB channels of source image by alpha channel
         // (not required for the Nearest algorithm)
@@ -60,6 +69,7 @@ impl ImageData {
         Self {
             width: dst.width(),
             height: dst.height(),
+            rowstride: dst.width() as i32 * 4,
             data: dst.into_vec(),
             ..rgba
         }
@@ -146,5 +156,41 @@ impl<'a> TryFrom<Structure<'a>> for ImageData {
             channels,
             data,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resized(width: u32, height: u32) -> ImageData {
+        ImageData {
+            width,
+            height,
+            rowstride: width as i32 * 3,
+            has_alpha: false,
+            bits_per_sample: 8,
+            channels: 3,
+            data: vec![128; (width * height * 3) as usize],
+        }
+        .into_rgba()
+    }
+
+    #[test]
+    fn large_picture_is_capped_and_keeps_its_shape() {
+        let image = resized(400, 200);
+        assert_eq!((image.width, image.height), (64, 32));
+        assert_eq!(image.rowstride, 64 * 4);
+        assert_eq!(image.data.len(), 64 * 32 * 4);
+
+        let thin = resized(1000, 2);
+        assert_eq!((thin.width, thin.height), (64, 1));
+    }
+
+    #[test]
+    fn small_picture_is_not_scaled() {
+        let image = resized(48, 20);
+        assert_eq!((image.width, image.height), (48, 20));
+        assert_eq!(image.data.len(), 48 * 20 * 4);
     }
 }
