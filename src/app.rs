@@ -831,6 +831,10 @@ impl cosmic::Application for CosmicNotifications {
     fn update(&mut self, message: Message) -> Task<Self::Message> {
         match message {
             Message::ActivateNotification(id) => {
+                if crate::swipe::was_swipe() {
+                    tracing::debug!("a swipe over a banner is not a tap");
+                    return Task::none();
+                }
                 tracing::trace!("requesting token for {id}");
                 return self.request_activation(id, None);
             }
@@ -947,14 +951,18 @@ impl cosmic::Application for CosmicNotifications {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch(vec![
-            listen_raw(|e, _, id| match e {
-                cosmic::iced::Event::Window(iced::window::Event::Opened { position: _, size }) => {
-                    Some(Message::PopupSize(id, size))
+            listen_raw(|e, _, id| {
+                crate::swipe::follow(&e);
+                match e {
+                    cosmic::iced::Event::Window(iced::window::Event::Opened {
+                        position: _,
+                        size,
+                    }) => Some(Message::PopupSize(id, size)),
+                    cosmic::iced::Event::Window(iced::window::Event::Resized(s)) => {
+                        Some(Message::PopupSize(id, s))
+                    }
+                    _ => None,
                 }
-                cosmic::iced::Event::Window(iced::window::Event::Resized(s)) => {
-                    Some(Message::PopupSize(id, s))
-                }
-                _ => None,
             }),
             self.core
                 .watch_config(cosmic_notifications_config::ID)

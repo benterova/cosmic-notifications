@@ -1,4 +1,8 @@
-use crate::{config::VERSION, subscriptions::applet};
+use crate::{
+    config::VERSION,
+    launch::{self, Origin, Origins},
+    subscriptions::applet,
+};
 use cosmic::iced::{
     Subscription,
     futures::{self, SinkExt},
@@ -119,6 +123,7 @@ impl Machine<Start> {
 
 impl Machine<Waiting> {
     pub async fn exec(mut self, mut conns: Conns) {
+        let mut origins = Origins::default();
         loop {
             if let Some(next) = conns.rx.recv().await {
                 match next {
@@ -145,6 +150,14 @@ impl Machine<Waiting> {
                             error!("Failed to signal activated notification {}", err);
                         }
                         tracing::trace!("Activated application");
+
+                        let origin = origins.remove(id).filter(|_| action == "default");
+                        if let Some(origin) = origin {
+                            let session = conns.notifications.clone();
+                            tokio::spawn(async move {
+                                launch::if_closed(&session, origin, id, token).await;
+                            });
+                        }
                     }
                     Input::Closed(id, reason) => {
                         let object_server = conns.notifications.object_server();
@@ -160,13 +173,16 @@ impl Machine<Waiting> {
                             .await;
                         }
                     }
-                    Input::Notification(notification) => {
+                    Input::Notification(notification, origin) => {
+                        origins.insert(notification.id, origin);
                         _ = self.output.send(Event::Notification(notification)).await;
                     }
-                    Input::Replace(notification) => {
+                    Input::Replace(notification, origin) => {
+                        origins.insert(notification.id, origin);
                         _ = self.output.send(Event::Replace(notification)).await;
                     }
                     Input::CloseNotification(id) => {
+                        origins.remove(id);
                         _ = self.output.send(Event::CloseNotification(id)).await;
 
                         let object_server = conns.notifications.object_server();
@@ -184,6 +200,7 @@ impl Machine<Waiting> {
                         }
                     }
                     Input::Dismissed(id) => {
+                        origins.remove(id);
                         let object_server = conns.notifications.object_server();
                         let Ok(iface_ref) = object_server
                             .interface::<_, Notifications>("/org/freedesktop/Notifications")
@@ -240,8 +257,8 @@ pub enum Input {
         id: u32,
         action: ActionId,
     },
-    Notification(Notification),
-    Replace(Notification),
+    Notification(Notification, Option<Origin>),
+    Replace(Notification, Option<Origin>),
     CloseNotification(u32),
     Closed(u32, CloseReason),
     Dismissed(u32),
@@ -399,6 +416,7 @@ impl Notifications {
     #[allow(clippy::too_many_arguments)]
     async fn notify(
         &mut self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         app_name: &str,
         replaces_id: u32,
         app_icon: &str,
@@ -437,14 +455,21 @@ impl Notifications {
         );
 
         let transient = n.transient();
+        let origin = header
+            .sender()
+            .zip(n.desktop_entry())
+            .map(|(sender, entry)| Origin {
+                sender: sender.to_string(),
+                desktop_entry: entry.to_owned(),
+            });
 
         // Queue the toast first, so that a hung subscriber cannot delay it.
         if let Err(err) = self
             .0
             .send(if replaces_id == 0 {
-                Input::Notification(n)
+                Input::Notification(n, origin)
             } else {
-                Input::Replace(n)
+                Input::Replace(n, origin)
             })
             .await
         {
