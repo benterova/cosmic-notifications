@@ -23,7 +23,7 @@ use cosmic::surface;
 use cosmic::surface::action::LiveSettings;
 use cosmic::widget::{autosize, button, icon, text};
 use cosmic::{Application, Element, app::Task};
-use cosmic_notifications_config::{NotificationsConfig, UrgencyFilter};
+use cosmic_notifications_config::{NotificationsConfig, UrgencyFilter, quiet};
 use cosmic_notifications_util::markup::{html_to_spans, truncate_spans};
 use cosmic_notifications_util::{ActionId, CloseReason, Notification};
 use cosmic_panel_config::{CosmicPanelConfig, CosmicPanelOuput, PanelAnchor};
@@ -593,6 +593,11 @@ impl CosmicNotifications {
         &mut self,
         notification: Notification,
     ) -> Task<<CosmicNotifications as cosmic::app::Application>::Message> {
+        // The list of notifications has it already.
+        let names = [notification.desktop_entry(), Some(&*notification.app_name)];
+        if quiet::is_quiet(names.into_iter().flatten()) {
+            return Task::none();
+        }
         let mut timeout = u32::try_from(notification.expire_timeout).unwrap_or(3000);
         let max_timeout = if notification.urgency() == 2 {
             self.config.max_timeout_urgent
